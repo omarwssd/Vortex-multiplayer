@@ -42,6 +42,10 @@ const wss = new WebSocket.Server({
     maxPayload: MAX_MESSAGE_SIZE
 });
 
+// --------------------------------------------------
+// BASIC FUNCTIONS
+// --------------------------------------------------
+
 function send(ws, data) {
     if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify(data));
@@ -237,7 +241,6 @@ function cleanCarTuning(value) {
         return {};
     }
 
-    // Limit the amount of tuning data stored per player.
     const json = JSON.stringify(value);
 
     if (json.length > 8000) {
@@ -262,6 +265,10 @@ function cleanCarTuning(value) {
 
     return result;
 }
+
+// --------------------------------------------------
+// CREATE ROOM
+// --------------------------------------------------
 
 function createRoom(ws, data) {
     const client = clients.get(ws);
@@ -334,6 +341,10 @@ function createRoom(ws, data) {
 
     console.log("Room created:", code);
 }
+
+// --------------------------------------------------
+// JOIN ROOM
+// --------------------------------------------------
 
 function joinRoom(ws, data) {
     const client = clients.get(ws);
@@ -694,11 +705,17 @@ function updatePlayerState(ws, data) {
 function startRace(ws) {
     const client = clients.get(ws);
 
-    if (!client || !client.room_code) return;
+    if (!client || !client.room_code) {
+        console.log("[RACE] Start rejected: client is not in a room.");
+        return;
+    }
 
     const room = getRoom(client.room_code);
 
-    if (!room) return;
+    if (!room) {
+        console.log("[RACE] Start rejected: room not found.");
+        return;
+    }
 
     if (room.host_id !== client.id) {
         return send(ws, {
@@ -707,7 +724,10 @@ function startRace(ws) {
         });
     }
 
-    if (room.race_started) return;
+    if (room.race_started) {
+        console.log("[RACE] Race is already running:", room.code);
+        return;
+    }
 
     if (room.players.size !== 2) {
         return send(ws, {
@@ -716,18 +736,13 @@ function startRace(ws) {
         });
     }
 
+    // Check that both players have selected cars.
+    // Ready status is deliberately NOT checked.
     for (const player of room.players.values()) {
-        if (!player.ready) {
-            return send(ws, {
-                type: "error",
-                message: "Both players must be ready."
-            });
-        }
-
         if (!player.car_scene) {
             return send(ws, {
                 type: "error",
-                message: "Both players must select a car."
+                message: player.username + " has not selected a car."
             });
         }
     }
@@ -740,6 +755,15 @@ function startRace(ws) {
         player.race_result = null;
     }
 
+    console.log("------------------------------------");
+    console.log("[RACE] Starting race:", room.code);
+    console.log("[RACE] Players:", room.players.size);
+    console.log("[RACE] Race index:", room.race_index);
+    console.log("[RACE] Host:", room.host_id);
+    console.log("[RACE] Start timestamp:", room.race_start_timestamp);
+    console.log("[RACE] Ready status ignored.");
+    console.log("------------------------------------");
+
     broadcast(room, {
         type: "race_started",
         room_code: room.code,
@@ -749,7 +773,9 @@ function startRace(ws) {
         start_timestamp: room.race_start_timestamp
     });
 
-    console.log("Race started:", room.code);
+    sendRoomState(room);
+
+    console.log("[RACE] Race start event sent to both players.");
 }
 
 // --------------------------------------------------
@@ -1030,6 +1056,10 @@ setInterval(() => {
         }
     }
 }, 10000);
+
+// --------------------------------------------------
+// START SERVER
+// --------------------------------------------------
 
 server.listen(PORT, "0.0.0.0", () => {
     console.log(
