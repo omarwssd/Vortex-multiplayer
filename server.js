@@ -266,9 +266,6 @@ function removePlayerFromRoom(ws) {
 
     } else {
 
-        // A player leaving before the race starts
-        // invalidates the previous staging state.
-
         for (const remaining of room.players.values()) {
             remaining.ready = false;
             remaining.staged = false;
@@ -377,6 +374,125 @@ function cleanCarTuning(value) {
     }
 
     return result;
+}
+
+
+// ==================================================
+// AUTOMATIC RACE START
+// ==================================================
+
+function tryStartRace(room, reason = "unknown") {
+
+    if (!room) return false;
+
+    if (room.race_started) {
+        return false;
+    }
+
+    if (room.players.size !== MAX_PLAYERS_PER_ROOM) {
+
+        console.log(
+            "[RACE] Waiting for players:",
+            room.players.size,
+            "/",
+            MAX_PLAYERS_PER_ROOM
+        );
+
+        return false;
+    }
+
+    const playerList = Array.from(room.players.values());
+
+    // Check that both players have selected cars.
+
+    for (const player of playerList) {
+
+        if (!player.car_scene) {
+
+            console.log(
+                "[RACE] Waiting for car selection:",
+                player.username
+            );
+
+            return false;
+        }
+    }
+
+    // Check that both players are staged.
+
+    for (const player of playerList) {
+
+        if (!player.staged) {
+
+            console.log(
+                "[RACE] Waiting for staging:",
+                player.username,
+                "| Staged:",
+                player.staged
+            );
+
+            return false;
+        }
+    }
+
+    // Both players have cars and both are staged.
+    // Start automatically without waiting for a host request.
+
+    room.race_started = true;
+
+    room.race_start_timestamp =
+        Date.now() + RACE_START_DELAY;
+
+    for (const player of playerList) {
+
+        player.launched = false;
+        player.disqualified = false;
+        player.reaction_time = -1;
+
+        player.finished = false;
+        player.race_result = null;
+    }
+
+    console.log("");
+    console.log("========================================");
+    console.log("[RACE] AUTOMATIC RACE START");
+    console.log("[RACE] Room:", room.code);
+    console.log("[RACE] Trigger:", reason);
+    console.log("[RACE] Players:", playerList.length);
+
+    for (const player of playerList) {
+
+        console.log(
+            "[RACE] Player:",
+            player.username,
+            "| Car:",
+            player.car_name,
+            "| Staged:",
+            player.staged
+        );
+    }
+
+    console.log("[RACE] Race index:", room.race_index);
+    console.log("[RACE] Host:", room.host_id);
+    console.log("[RACE] Shared start timestamp:", room.race_start_timestamp);
+    console.log("[RACE] Countdown delay:", RACE_START_DELAY, "ms");
+    console.log("========================================");
+    console.log("");
+
+    // Both clients receive the exact same timestamp.
+
+    broadcast(room, {
+        type: "race_started",
+        room_code: room.code,
+        race_index: room.race_index,
+        host_id: room.host_id,
+        players: getPlayerList(room),
+        start_timestamp: room.race_start_timestamp
+    });
+
+    sendRoomState(room);
+
+    return true;
 }
 
 
@@ -643,14 +759,21 @@ function setPlayerCar(ws, data) {
         });
     }
 
+    const carChanged =
+        player.car_scene !== carScene ||
+        player.car_uid !== carUid;
+
     player.car_scene = carScene;
     player.car_uid = carUid;
     player.car_name = carName;
     player.car_tuning = cleanCarTuning(data.car_tuning);
 
     player.car_state = null;
-    player.ready = false;
-    player.staged = false;
+
+    if (carChanged) {
+        player.ready = false;
+        player.staged = false;
+    }
 
     broadcast(room, {
         type: "player_car_updated",
@@ -669,6 +792,11 @@ function setPlayerCar(ws, data) {
         player.car_name,
         player.car_scene
     );
+
+    // A car registration may have been the last missing
+    // requirement for an already-staged player.
+
+    tryStartRace(room, "car registration");
 }
 
 
@@ -916,29 +1044,45 @@ function relayRaceEvent(ws, data) {
 
     // --------------------------------------------------
     // STAGING
-    // Godot sends { staged: true/false }
     // --------------------------------------------------
 
     if (eventName === "staging") {
 
-        if (room.race_started) return;
-
-        if (typeof payload.staged !== "boolean") {
-            console.log("[RACE] Invalid staging payload.");
+        if (room.race_started) {
+            console.log(
+                "[RACE] Ignored staging event because race is active:",
+                player.username
+            );
             return;
         }
 
-        if (!player.car_scene) return;
+        if (typeof payload.staged !== "boolean") {
+
+            console.log(
+                "[RACE] Invalid staging payload from:",
+                player.username
+            );
+
+            return;
+        }
+
+        // Accept staging status and store it on the server.
 
         player.staged = payload.staged;
 
         cleanPayload.staged = player.staged;
 
         console.log(
-            "[RACE] Staging:",
+            "[RACE] STAGING UPDATE:",
             player.username,
-            player.staged
+            "| Staged:",
+            player.staged,
+            "| Room:",
+            room.code
         );
+
+        // Send the staging event to BOTH clients,
+        // including the player who sent it.
 
         broadcast(room, {
             type: "race_event",
@@ -950,14 +1094,27 @@ function relayRaceEvent(ws, data) {
             timestamp: Date.now()
         });
 
+        // Send the updated player staged values.
+
         sendRoomState(room);
+
+        // THIS IS THE IMPORTANT FIX:
+        // The server automatically starts when both are staged.
+
+        tryStartRace(room, "both players staged");
 
         return;
     }
 
-    // All remaining events require an active race.
+    // Other events require an active race.
 
-    if (!room.race_started) return;
+    if (!room.race_started) {
+        console.log(
+            "[RACE EVENT] Ignored event before race start:",
+            eventName
+        );
+        return;
+    }
 
     // --------------------------------------------------
     // REACTION TIME
@@ -1030,7 +1187,7 @@ function relayRaceEvent(ws, data) {
 
 
 // ==================================================
-// RACE START SYNCHRONIZATION
+// RACE START REQUEST
 // ==================================================
 
 function startRace(ws) {
@@ -1038,7 +1195,11 @@ function startRace(ws) {
     const client = clients.get(ws);
 
     if (!client || !client.room_code) {
-        console.log("[RACE] Rejected: player is not in a room.");
+
+        console.log(
+            "[RACE] Start rejected: player is not in a room."
+        );
+
         return;
     }
 
@@ -1054,78 +1215,53 @@ function startRace(ws) {
         });
     }
 
-    if (room.race_started) return;
+    if (room.race_started) {
 
-    if (room.players.size !== MAX_PLAYERS_PER_ROOM) {
+        console.log(
+            "[RACE] Start request ignored. Race already started:",
+            room.code
+        );
+
+        return;
+    }
+
+    console.log(
+        "[RACE] Host requested start:",
+        room.code
+    );
+
+    // Same validation and start logic as automatic staging.
+
+    const started = tryStartRace(room, "host request");
+
+    if (!started && !room.race_started) {
+
+        const players = Array.from(room.players.values());
+
+        for (const player of players) {
+
+            if (!player.car_scene) {
+
+                return send(ws, {
+                    type: "error",
+                    message: player.username + " has not selected a car."
+                });
+            }
+
+            if (!player.staged) {
+
+                return send(ws, {
+                    type: "error",
+                    message: player.username + " has not staged their car."
+                });
+            }
+        }
 
         return send(ws, {
             type: "error",
-            message: "Two players are required."
+            message: "Race could not start. Check the server logs."
         });
     }
-
-    // Both players must have selected cars.
-
-    for (const player of room.players.values()) {
-
-        if (!player.car_scene) {
-
-            return send(ws, {
-                type: "error",
-                message: player.username + " has not selected a car."
-            });
-        }
-    }
-
-    // Both players must be staged.
-
-    for (const player of room.players.values()) {
-
-        if (!player.staged) {
-
-            return send(ws, {
-                type: "error",
-                message: player.username + " has not staged their car."
-            });
-        }
-    }
-
-    room.race_started = true;
-
-    // This is the shared server timestamp.
-    // Both clients use exactly the same timestamp.
-
-    room.race_start_timestamp = Date.now() + RACE_START_DELAY;
-
-    for (const player of room.players.values()) {
-
-        player.launched = false;
-        player.disqualified = false;
-        player.reaction_time = -1;
-
-        player.finished = false;
-        player.race_result = null;
-    }
-
-    console.log("------------------------------------");
-    console.log("[RACE] Starting:", room.code);
-    console.log("[RACE] Players:", room.players.size);
-    console.log("[RACE] Race index:", room.race_index);
-    console.log("[RACE] Host:", room.host_id);
-    console.log("[RACE] Timestamp:", room.race_start_timestamp);
-    console.log("[RACE] Both players staged.");
-    console.log("------------------------------------");
-
-    broadcast(room, {
-        type: "race_started",
-        room_code: room.code,
-        race_index: room.race_index,
-        host_id: room.host_id,
-        players: getPlayerList(room),
-        start_timestamp: room.race_start_timestamp
-    });
-
-    sendRoomState(room);
 }
 
 
@@ -1166,8 +1302,6 @@ function finishRace(ws, data) {
         player.reaction_time
     );
 
-    // Notify the other player about this individual finish.
-
     broadcast(room, {
         type: "race_finished",
         player_id: client.id,
@@ -1181,9 +1315,6 @@ function finishRace(ws, data) {
         .every(player => player.finished);
 
     if (allFinished) {
-
-        // The Godot manager expects race_complete.results
-        // to be a Dictionary, not an Array.
 
         const results = {
             room_code: room.code,
@@ -1379,7 +1510,8 @@ function handleMessage(ws, rawMessage) {
             send(ws, {
                 type: "pong",
                 timestamp: Date.now(),
-                server_timestamp: Date.now()
+                server_timestamp: Date.now(),
+                client_timestamp: data.client_timestamp || 0
             });
 
             break;
@@ -1463,6 +1595,7 @@ setInterval(() => {
 
             disconnectPlayer(ws);
         }
+
     }
 
 }, 10000);
