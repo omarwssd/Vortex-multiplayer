@@ -24,7 +24,8 @@ const ALLOWED_RACE_EVENTS = [
     "launch",
     "race_points_checkpoint",
     "race_points_reaction",
-    "race_points_finish"
+    "race_points_finish",
+    "tree_light"
 ];
 
 const ALLOWED_CHECKPOINTS = [
@@ -34,6 +35,8 @@ const ALLOWED_CHECKPOINTS = [
     "1/4 Mile",
     "1/2 Mile"
 ];
+
+const TIE_THRESHOLD = 0.0005;
 
 
 // ==================================================
@@ -141,6 +144,7 @@ function sendRoomState(room) {
         race_index: room.race_index,
 
         race_started: room.race_started,
+        race_completed: room.race_completed,
         race_start_timestamp: room.race_start_timestamp,
 
         players: getPlayerList(room)
@@ -291,8 +295,12 @@ function removePlayerFromRoom(ws) {
         );
     }
 
-    if (room.race_started) {
+    // Only cancel a race if it is still active.
+    // A completed race must keep its results.
+
+    if (room.race_started && !room.race_completed) {
         room.race_started = false;
+        room.race_completed = false;
         room.race_start_timestamp = 0;
 
         for (const remaining of room.players.values()) {
@@ -303,7 +311,7 @@ function removePlayerFromRoom(ws) {
             type: "race_cancelled",
             reason: "A player left the race."
         });
-    } else {
+    } else if (!room.race_started) {
         for (const remaining of room.players.values()) {
             remaining.ready = false;
             remaining.staged = false;
@@ -423,19 +431,13 @@ function cleanRaceResult(value) {
         30
     );
 
-    if (finishDistance) {
+    if (ALLOWED_CHECKPOINTS.includes(finishDistance)) {
         result.finish_distance = finishDistance;
     }
 
     if (validNumber(value.total_time, 0, 3600)) {
         result.total_time = value.total_time;
     }
-
-    if (validNumber(value.reaction_time, -1, 30)) {
-        result.reaction_time = value.reaction_time;
-    }
-
-    // Preserve checkpoint times.
 
     if (value.distances &&
         typeof value.distances === "object" &&
@@ -463,10 +465,6 @@ function cleanRaceResult(value) {
 function determineRaceWinner(room) {
     const players = Array.from(room.players.values());
 
-    // A valid winner must have finished,
-    // must not be disqualified,
-    // and must have a valid race time.
-
     const validPlayers = players.filter(player =>
         player.finished &&
         !player.disqualified &&
@@ -474,7 +472,7 @@ function determineRaceWinner(room) {
         validNumber(player.race_result.total_time, 0, 3600)
     );
 
-    // Nobody completed a valid race.
+    // Nobody has a valid result.
 
     if (validPlayers.length === 0) {
         return {
@@ -493,10 +491,12 @@ function determineRaceWinner(room) {
             winner: {
                 player_id: player.id,
                 username: player.username,
-                total_time: player.race_result.total_time
+                total_time: player.race_result.total_time,
+                finish_distance: player.race_result.finish_distance || "",
+                reaction_time: player.reaction_time
             },
             is_tie: false,
-            reason: "opponent_disqualified"
+            reason: "only_one_valid_result"
         };
     }
 
@@ -506,9 +506,9 @@ function determineRaceWinner(room) {
     const firstTime = first.race_result.total_time;
     const secondTime = second.race_result.total_time;
 
-    // Equal times are a tie.
+    // Tie detection.
 
-    if (Math.abs(firstTime - secondTime) < 0.0005) {
+    if (Math.abs(firstTime - secondTime) < TIE_THRESHOLD) {
         return {
             winner: null,
             is_tie: true,
@@ -522,7 +522,9 @@ function determineRaceWinner(room) {
         winner: {
             player_id: winner.id,
             username: winner.username,
-            total_time: winner.race_result.total_time
+            total_time: winner.race_result.total_time,
+            finish_distance: winner.race_result.finish_distance || "",
+            reaction_time: winner.reaction_time
         },
         is_tie: false,
         reason: "fastest_time"
@@ -575,9 +577,10 @@ function tryStartRace(room, reason = "unknown") {
         return false;
     }
 
-    // BOTH PLAYERS READY
+    // BOTH PLAYERS ARE STAGED.
 
     room.race_started = true;
+    room.race_completed = false;
 
     room.race_start_timestamp =
         Date.now() + RACE_START_DELAY;
@@ -679,6 +682,7 @@ function createRoom(ws, data) {
         created_at: Date.now(),
 
         race_started: false,
+        race_completed: false,
         race_start_timestamp: 0
     };
 
@@ -947,7 +951,12 @@ function setRace(ws, data) {
         });
     }
 
-    if (room.race_started) return;
+    if (room.race_started) {
+        return send(ws, {
+            type: "error",
+            message: "You cannot change the race during an active race."
+        });
+    }
 
     const raceIndex = Number(data.race_index);
 
@@ -1174,6 +1183,10 @@ function relayRaceEvent(ws, data) {
             return;
         }
 
+        if (!player.car_scene) {
+            return;
+        }
+
         let staged = payload.staged;
 
         if (typeof staged !== "boolean") {
@@ -1222,11 +1235,11 @@ function relayRaceEvent(ws, data) {
         return;
     }
 
-    // OTHER EVENTS REQUIRE ACTIVE RACE
+    // OTHER EVENTS REQUIRE ACTIVE RACE.
 
-    if (!room.race_started) {
+    if (!room.race_started || room.race_completed) {
         console.log(
-            "[RACE EVENT] Ignored before race start:",
+            "[RACE EVENT] Ignored outside active race:",
             eventName
         );
 
@@ -1300,7 +1313,7 @@ function relayRaceEvent(ws, data) {
         );
     }
 
-    // FINISH INFORMATION
+    // FINISH INFORMATION RELAY
 
     else if (eventName === "race_points_finish") {
         const finishDistance = cleanString(
@@ -1308,7 +1321,7 @@ function relayRaceEvent(ws, data) {
             30
         );
 
-        if (!finishDistance ||
+        if (!ALLOWED_CHECKPOINTS.includes(finishDistance) ||
             !validNumber(payload.total_time, 0, 3600)) {
             return;
         }
@@ -1319,6 +1332,29 @@ function relayRaceEvent(ws, data) {
         console.log(
             `[RACE POINTS FINISH] ${role} | ` +
             `${finishDistance} | ${payload.total_time}`
+        );
+    }
+
+    // TREE LIGHT SYNCHRONIZATION
+
+    else if (eventName === "tree_light") {
+        const index = payload.index;
+        const visible = payload.visible;
+
+        if (!Number.isInteger(index) || index < 0 || index > 20) {
+            return;
+        }
+
+        if (typeof visible !== "boolean") {
+            return;
+        }
+
+        cleanPayload.index = index;
+        cleanPayload.visible = visible;
+
+        console.log(
+            `[TREE LIGHT] ${role} | ` +
+            `Light ${index} | Visible: ${visible}`
         );
     }
 
@@ -1415,17 +1451,24 @@ function finishRace(ws, data) {
 
     const room = getRoom(client.room_code);
 
-    if (!room || !room.race_started) return;
+    if (!room || !room.race_started || room.race_completed) {
+        return;
+    }
 
     const player = room.players.get(client.id);
 
-    if (!player || player.finished) return;
+    if (!player || player.finished) {
+        return;
+    }
 
-    // Sanitize race results without removing nested checkpoint data.
+    // Sanitize results without removing checkpoint data.
 
     const result = cleanRaceResult(data.data);
 
     player.finished = true;
+
+    // The server controls disqualification and reaction time.
+    // A client cannot submit its own disqualification status.
 
     player.race_result = {
         ...result,
@@ -1455,10 +1498,10 @@ function finishRace(ws, data) {
 
     sendRoomState(room);
 
-    // Check whether both players have submitted their results.
+    // Wait until both players submit their results.
 
     const allFinished = Array.from(room.players.values())
-        .every(player => player.finished);
+        .every(p => p.finished);
 
     if (!allFinished) {
         console.log(
@@ -1469,8 +1512,12 @@ function finishRace(ws, data) {
         return;
     }
 
-    // BOTH PLAYERS HAVE FINISHED.
-    // THE SERVER NOW DETERMINES THE WINNER.
+    // LOCK THE RESULTS.
+    // This prevents duplicate race_complete messages.
+
+    room.race_completed = true;
+
+    // SERVER DETERMINES THE WINNER.
 
     const winnerData = determineRaceWinner(room);
 
@@ -1481,18 +1528,29 @@ function finishRace(ws, data) {
         players: getPlayerList(room),
 
         winner: winnerData.winner,
+
+        winner_id: winnerData.winner
+            ? winnerData.winner.player_id
+            : "",
+
+        winner_name: winnerData.winner
+            ? winnerData.winner.username
+            : "",
+
         is_tie: winnerData.is_tie,
         result_reason: winnerData.reason,
 
         completed_at: Date.now()
     };
 
-    // Send identical results to both clients.
+    // Both players receive identical results.
 
     broadcast(room, {
         type: "race_complete",
         results: results
     });
+
+    sendRoomState(room);
 
     if (winnerData.winner) {
         console.log("");
@@ -1572,7 +1630,12 @@ function resetRace(ws) {
         });
     }
 
-    if (!room.race_started) return;
+    if (!room.race_started || !room.race_completed) {
+        return send(ws, {
+            type: "error",
+            message: "The race must be completed before resetting."
+        });
+    }
 
     const allFinished = Array.from(room.players.values())
         .every(player => player.finished);
@@ -1585,6 +1648,7 @@ function resetRace(ws) {
     }
 
     room.race_started = false;
+    room.race_completed = false;
     room.race_start_timestamp = 0;
 
     for (const player of room.players.values()) {
@@ -1822,5 +1886,6 @@ server.listen(PORT, "0.0.0.0", () => {
     console.log("[SERVER] Race start delay:", RACE_START_DELAY);
     console.log("[SERVER] WebSocket heartbeat:", HEARTBEAT_INTERVAL);
     console.log("[SERVER] Race points synchronization: ENABLED");
+    console.log("[SERVER] Tree light synchronization: ENABLED");
     console.log("[SERVER] Server-side winner detection: ENABLED");
 });
