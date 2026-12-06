@@ -7,11 +7,13 @@ const PORT = process.env.PORT || 10000;
 
 const MAX_PLAYERS_PER_ROOM = 2;
 const MAX_MESSAGE_SIZE = 32 * 1024;
-const PLAYER_TIMEOUT = 30000;
+const PLAYER_TIMEOUT = 45000;
 const MAX_STATE_RATE = 30;
 const RACE_START_DELAY = 4000;
 const MAX_USERNAME_LENGTH = 20;
 const MAX_CAR_PATH_LENGTH = 200;
+
+const HEARTBEAT_INTERVAL = 15000;
 
 const rooms = new Map();
 const clients = new Map();
@@ -29,9 +31,7 @@ const ALLOWED_RACE_EVENTS = [
 // ==================================================
 
 const server = http.createServer((req, res) => {
-
     if (req.url === "/") {
-
         res.writeHead(200, {
             "Content-Type": "application/json"
         });
@@ -51,7 +51,6 @@ const server = http.createServer((req, res) => {
     res.end("Not found");
 });
 
-
 const wss = new WebSocket.Server({
     server,
     maxPayload: MAX_MESSAGE_SIZE
@@ -63,7 +62,6 @@ const wss = new WebSocket.Server({
 // ==================================================
 
 function send(ws, data) {
-
     if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify(data));
         return true;
@@ -74,9 +72,7 @@ function send(ws, data) {
 
 
 function broadcast(room, data, exclude = null) {
-
     for (const player of room.players.values()) {
-
         if (player.ws !== exclude) {
             send(player.ws, data);
         }
@@ -94,13 +90,17 @@ function getRoom(code) {
 }
 
 
+function getPlayerRole(room, player) {
+    return player.id === room.host_id ? "HOST" : "JOINER";
+}
+
+
 function getPlayerList(room) {
-
     return Array.from(room.players.values()).map(player => ({
-
         player_id: player.id,
         username: player.username,
         is_host: player.id === room.host_id,
+        role: getPlayerRole(room, player),
 
         race_index: room.race_index,
         ready: player.ready,
@@ -124,7 +124,6 @@ function getPlayerList(room) {
 
 
 function sendRoomState(room) {
-
     broadcast(room, {
         type: "room_state",
         room_code: room.code,
@@ -140,9 +139,7 @@ function sendRoomState(room) {
 
 
 function createPlayer(client, ws) {
-
     return {
-
         id: client.id,
         ws,
         username: client.username,
@@ -169,11 +166,40 @@ function createPlayer(client, ws) {
 
 
 // ==================================================
+// STAGING DEBUG
+// ==================================================
+
+function logStagingState(room, reason = "") {
+    console.log("");
+    console.log("========== STAGING STATUS ==========");
+    console.log("[STAGING] Room:", room.code);
+    console.log("[STAGING] Reason:", reason);
+
+    for (const player of room.players.values()) {
+        console.log(
+            `[STAGING] ${getPlayerRole(room, player)} | ` +
+            `Username: ${player.username} | ` +
+            `ID: ${player.id} | ` +
+            `Car: ${player.car_name || "NONE"} | ` +
+            `Staged: ${player.staged}`
+        );
+    }
+
+    const bothStaged =
+        room.players.size === MAX_PLAYERS_PER_ROOM &&
+        Array.from(room.players.values()).every(p => p.staged);
+
+    console.log("[STAGING] Both players staged:", bothStaged);
+    console.log("====================================");
+    console.log("");
+}
+
+
+// ==================================================
 // RESET PLAYER RACE DATA
 // ==================================================
 
 function resetPlayerRaceData(player) {
-
     player.ready = false;
 
     player.staged = false;
@@ -194,7 +220,6 @@ function resetPlayerRaceData(player) {
 // ==================================================
 
 function removePlayerFromRoom(ws) {
-
     const client = clients.get(ws);
 
     if (!client || !client.room_code) {
@@ -215,11 +240,13 @@ function removePlayerFromRoom(ws) {
         return;
     }
 
+    const leavingRole = getPlayerRole(room, player);
+
     room.players.delete(client.id);
     client.room_code = null;
 
     console.log(
-        "[ROOM] Player left:",
+        `[ROOM] ${leavingRole} left:`,
         client.id,
         room.code
     );
@@ -231,7 +258,6 @@ function removePlayerFromRoom(ws) {
     });
 
     if (room.players.size === 0) {
-
         rooms.delete(room.code);
 
         console.log("[ROOM] Room deleted:", room.code);
@@ -239,7 +265,6 @@ function removePlayerFromRoom(ws) {
     }
 
     if (room.host_id === client.id) {
-
         const nextHost = room.players.values().next().value;
 
         room.host_id = nextHost.id;
@@ -248,10 +273,15 @@ function removePlayerFromRoom(ws) {
             type: "host_changed",
             host_id: room.host_id
         });
+
+        console.log(
+            "[ROOM] New host:",
+            nextHost.username,
+            nextHost.id
+        );
     }
 
     if (room.race_started) {
-
         room.race_started = false;
         room.race_start_timestamp = 0;
 
@@ -263,21 +293,20 @@ function removePlayerFromRoom(ws) {
             type: "race_cancelled",
             reason: "A player left the race."
         });
-
     } else {
-
         for (const remaining of room.players.values()) {
             remaining.ready = false;
             remaining.staged = false;
         }
     }
 
+    logStagingState(room, "Player disconnected");
+
     sendRoomState(room);
 }
 
 
 function disconnectPlayer(ws) {
-
     removePlayerFromRoom(ws);
     clients.delete(ws);
 }
@@ -288,14 +317,12 @@ function disconnectPlayer(ws) {
 // ==================================================
 
 function validateCode(code) {
-
     return typeof code === "string" &&
         /^[A-Z0-9]{4,12}$/.test(code);
 }
 
 
 function cleanString(value, maxLength) {
-
     if (typeof value !== "string") {
         return "";
     }
@@ -305,7 +332,6 @@ function cleanString(value, maxLength) {
 
 
 function validNumber(value, min, max) {
-
     return typeof value === "number" &&
         Number.isFinite(value) &&
         value >= min &&
@@ -314,7 +340,6 @@ function validNumber(value, min, max) {
 
 
 function cleanVector(value, limit = 100000) {
-
     if (!Array.isArray(value) || value.length !== 3) {
         return null;
     }
@@ -322,7 +347,6 @@ function cleanVector(value, limit = 100000) {
     const result = [];
 
     for (const number of value) {
-
         if (!validNumber(number, -limit, limit)) {
             return null;
         }
@@ -335,7 +359,6 @@ function cleanVector(value, limit = 100000) {
 
 
 function cleanCarTuning(value) {
-
     if (!value || typeof value !== "object" ||
         Array.isArray(value)) {
         return {};
@@ -350,23 +373,19 @@ function cleanCarTuning(value) {
     const result = {};
 
     for (const [key, val] of Object.entries(value)) {
-
         if (typeof key !== "string" || key.length > 50) {
             continue;
         }
 
         if (typeof val === "number" && Number.isFinite(val)) {
-
             result[key] = Math.max(
                 -1000000,
                 Math.min(1000000, val)
             );
-
         } else if (
             typeof val === "boolean" ||
             typeof val === "string"
         ) {
-
             result[key] = typeof val === "string"
                 ? val.slice(0, 200)
                 : val;
@@ -382,20 +401,13 @@ function cleanCarTuning(value) {
 // ==================================================
 
 function tryStartRace(room, reason = "unknown") {
-
-    if (!room) return false;
-
-    if (room.race_started) {
+    if (!room || room.race_started) {
         return false;
     }
 
     if (room.players.size !== MAX_PLAYERS_PER_ROOM) {
-
         console.log(
-            "[RACE] Waiting for players:",
-            room.players.size,
-            "/",
-            MAX_PLAYERS_PER_ROOM
+            `[RACE] Waiting for players: ${room.players.size}/2`
         );
 
         return false;
@@ -403,14 +415,12 @@ function tryStartRace(room, reason = "unknown") {
 
     const playerList = Array.from(room.players.values());
 
-    // Check that both players have selected cars.
+    // Both players must have registered cars.
 
     for (const player of playerList) {
-
         if (!player.car_scene) {
-
             console.log(
-                "[RACE] Waiting for car selection:",
+                `[RACE] Waiting for car: ${getPlayerRole(room, player)} | ` +
                 player.username
             );
 
@@ -418,25 +428,26 @@ function tryStartRace(room, reason = "unknown") {
         }
     }
 
-    // Check that both players are staged.
+    // Both players must be staged.
 
-    for (const player of playerList) {
+    const notStaged = playerList.filter(player => !player.staged);
 
-        if (!player.staged) {
-
+    if (notStaged.length > 0) {
+        for (const player of notStaged) {
             console.log(
-                "[RACE] Waiting for staging:",
-                player.username,
-                "| Staged:",
-                player.staged
+                `[RACE] Waiting for staging: ${getPlayerRole(room, player)} | ` +
+                `Username: ${player.username} | ` +
+                `ID: ${player.id} | ` +
+                `Staged: ${player.staged}`
             );
-
-            return false;
         }
+
+        return false;
     }
 
-    // Both players have cars and both are staged.
-    // Start automatically without waiting for a host request.
+    // ==========================================
+    // BOTH PLAYERS READY
+    // ==========================================
 
     room.race_started = true;
 
@@ -444,7 +455,6 @@ function tryStartRace(room, reason = "unknown") {
         Date.now() + RACE_START_DELAY;
 
     for (const player of playerList) {
-
         player.launched = false;
         player.disqualified = false;
         player.reaction_time = -1;
@@ -455,31 +465,27 @@ function tryStartRace(room, reason = "unknown") {
 
     console.log("");
     console.log("========================================");
+    console.log("[RACE] BOTH PLAYERS STAGED!");
     console.log("[RACE] AUTOMATIC RACE START");
     console.log("[RACE] Room:", room.code);
     console.log("[RACE] Trigger:", reason);
-    console.log("[RACE] Players:", playerList.length);
 
     for (const player of playerList) {
-
         console.log(
-            "[RACE] Player:",
-            player.username,
-            "| Car:",
-            player.car_name,
-            "| Staged:",
-            player.staged
+            `[RACE] ${getPlayerRole(room, player)} | ` +
+            `${player.username} | ` +
+            `${player.car_name} | STAGED`
         );
     }
 
     console.log("[RACE] Race index:", room.race_index);
     console.log("[RACE] Host:", room.host_id);
-    console.log("[RACE] Shared start timestamp:", room.race_start_timestamp);
+    console.log("[RACE] Shared timestamp:", room.race_start_timestamp);
     console.log("[RACE] Countdown delay:", RACE_START_DELAY, "ms");
     console.log("========================================");
     console.log("");
 
-    // Both clients receive the exact same timestamp.
+    // Send identical timestamp to both clients.
 
     broadcast(room, {
         type: "race_started",
@@ -501,7 +507,6 @@ function tryStartRace(room, reason = "unknown") {
 // ==================================================
 
 function createRoom(ws, data) {
-
     const client = clients.get(ws);
 
     if (!client) return;
@@ -509,7 +514,6 @@ function createRoom(ws, data) {
     const code = String(data.room_code || "").toUpperCase();
 
     if (!validateCode(code)) {
-
         return send(ws, {
             type: "error",
             message: "Invalid room code."
@@ -517,7 +521,6 @@ function createRoom(ws, data) {
     }
 
     if (client.room_code) {
-
         return send(ws, {
             type: "error",
             message: "You are already in a room."
@@ -525,7 +528,6 @@ function createRoom(ws, data) {
     }
 
     if (rooms.has(code)) {
-
         return send(ws, {
             type: "error",
             message: "That room code is already in use."
@@ -535,7 +537,6 @@ function createRoom(ws, data) {
     const raceIndex = Number(data.race_index);
 
     if (!Number.isInteger(raceIndex) || raceIndex < 0) {
-
         return send(ws, {
             type: "error",
             message: "Invalid race selection."
@@ -543,7 +544,6 @@ function createRoom(ws, data) {
     }
 
     const room = {
-
         code,
         host_id: client.id,
         race_index: raceIndex,
@@ -576,6 +576,7 @@ function createRoom(ws, data) {
     sendRoomState(room);
 
     console.log("[ROOM] Created:", code);
+    console.log("[ROOM] HOST:", client.username, client.id);
 }
 
 
@@ -584,7 +585,6 @@ function createRoom(ws, data) {
 // ==================================================
 
 function joinRoom(ws, data) {
-
     const client = clients.get(ws);
 
     if (!client) return;
@@ -592,7 +592,6 @@ function joinRoom(ws, data) {
     const code = String(data.room_code || "").toUpperCase();
 
     if (!validateCode(code)) {
-
         return send(ws, {
             type: "error",
             message: "Invalid room code."
@@ -600,7 +599,6 @@ function joinRoom(ws, data) {
     }
 
     if (client.room_code) {
-
         return send(ws, {
             type: "error",
             message: "You are already in a room."
@@ -610,7 +608,6 @@ function joinRoom(ws, data) {
     const room = getRoom(code);
 
     if (!room) {
-
         return send(ws, {
             type: "error",
             message: "Room does not exist."
@@ -618,7 +615,6 @@ function joinRoom(ws, data) {
     }
 
     if (room.race_started) {
-
         return send(ws, {
             type: "error",
             message: "The race has already started."
@@ -626,7 +622,6 @@ function joinRoom(ws, data) {
     }
 
     if (room.players.size >= MAX_PLAYERS_PER_ROOM) {
-
         return send(ws, {
             type: "error",
             message: "Room is full. Drag races support only 2 players."
@@ -657,7 +652,14 @@ function joinRoom(ws, data) {
 
     sendRoomState(room);
 
-    console.log("[ROOM] Player joined:", client.id, code);
+    console.log(
+        "[ROOM] JOINER:",
+        client.username,
+        client.id,
+        code
+    );
+
+    logStagingState(room, "Player joined");
 }
 
 
@@ -666,7 +668,6 @@ function joinRoom(ws, data) {
 // ==================================================
 
 function setUsername(ws, data) {
-
     const client = clients.get(ws);
 
     if (!client) return;
@@ -677,7 +678,6 @@ function setUsername(ws, data) {
     );
 
     if (!username) {
-
         return send(ws, {
             type: "error",
             message: "Invalid username."
@@ -691,7 +691,6 @@ function setUsername(ws, data) {
         : null;
 
     if (room) {
-
         const player = room.players.get(client.id);
 
         if (player) {
@@ -705,6 +704,8 @@ function setUsername(ws, data) {
         type: "username_set",
         username
     });
+
+    console.log("[PLAYER] Username set:", username, client.id);
 }
 
 
@@ -713,7 +714,6 @@ function setUsername(ws, data) {
 // ==================================================
 
 function setPlayerCar(ws, data) {
-
     const client = clients.get(ws);
 
     if (!client || !client.room_code) return;
@@ -723,7 +723,6 @@ function setPlayerCar(ws, data) {
     if (!room) return;
 
     if (room.race_started) {
-
         return send(ws, {
             type: "error",
             message: "You cannot change cars during a race."
@@ -744,7 +743,6 @@ function setPlayerCar(ws, data) {
 
     if (!carScene.startsWith("res://") ||
         carScene.includes("..")) {
-
         return send(ws, {
             type: "error",
             message: "Invalid car scene path."
@@ -752,7 +750,6 @@ function setPlayerCar(ws, data) {
     }
 
     if (!carName) {
-
         return send(ws, {
             type: "error",
             message: "Invalid car name."
@@ -773,6 +770,11 @@ function setPlayerCar(ws, data) {
     if (carChanged) {
         player.ready = false;
         player.staged = false;
+
+        console.log(
+            `[CAR] ${getPlayerRole(room, player)} changed car. ` +
+            "Staging reset."
+        );
     }
 
     broadcast(room, {
@@ -787,14 +789,13 @@ function setPlayerCar(ws, data) {
     sendRoomState(room);
 
     console.log(
-        "[CAR] Registered:",
+        `[CAR] ${getPlayerRole(room, player)} registered:`,
         player.username,
         player.car_name,
         player.car_scene
     );
 
-    // A car registration may have been the last missing
-    // requirement for an already-staged player.
+    logStagingState(room, "Car registered");
 
     tryStartRace(room, "car registration");
 }
@@ -805,7 +806,6 @@ function setPlayerCar(ws, data) {
 // ==================================================
 
 function setRace(ws, data) {
-
     const client = clients.get(ws);
 
     if (!client || !client.room_code) return;
@@ -815,7 +815,6 @@ function setRace(ws, data) {
     if (!room) return;
 
     if (room.host_id !== client.id) {
-
         return send(ws, {
             type: "error",
             message: "Only the host can change the race."
@@ -827,7 +826,6 @@ function setRace(ws, data) {
     const raceIndex = Number(data.race_index);
 
     if (!Number.isInteger(raceIndex) || raceIndex < 0) {
-
         return send(ws, {
             type: "error",
             message: "Invalid race selection."
@@ -848,6 +846,8 @@ function setRace(ws, data) {
 
     sendRoomState(room);
 
+    logStagingState(room, "Race selection changed");
+
     console.log("[ROOM] Race changed:", raceIndex);
 }
 
@@ -857,7 +857,6 @@ function setRace(ws, data) {
 // ==================================================
 
 function setPlayerReady(ws, data) {
-
     const client = clients.get(ws);
 
     if (!client || !client.room_code) return;
@@ -871,9 +870,7 @@ function setPlayerReady(ws, data) {
     if (!player) return;
 
     if (data.ready === true) {
-
         if (!player.car_scene) {
-
             return send(ws, {
                 type: "error",
                 message: "Select a car before getting ready."
@@ -881,7 +878,6 @@ function setPlayerReady(ws, data) {
         }
 
         if (room.players.size !== 2) {
-
             return send(ws, {
                 type: "error",
                 message: "Waiting for another player."
@@ -906,7 +902,6 @@ function setPlayerReady(ws, data) {
 // ==================================================
 
 function updatePlayerState(ws, data) {
-
     const client = clients.get(ws);
 
     if (!client || !client.room_code) return;
@@ -1004,7 +999,6 @@ function updatePlayerState(ws, data) {
 // ==================================================
 
 function relayRaceEvent(ws, data) {
-
     const client = clients.get(ws);
 
     if (!client || !client.room_code) return;
@@ -1035,58 +1029,63 @@ function relayRaceEvent(ws, data) {
         : {};
 
     if (!ALLOWED_RACE_EVENTS.includes(eventName)) {
-
         console.log("[RACE EVENT] Rejected:", eventName);
         return;
     }
 
+    const role = getPlayerRole(room, player);
     const cleanPayload = {};
 
-    // --------------------------------------------------
+    // ==========================================
     // STAGING
-    // --------------------------------------------------
+    // ==========================================
 
     if (eventName === "staging") {
-
         if (room.race_started) {
             console.log(
-                "[RACE] Ignored staging event because race is active:",
-                player.username
+                "[STAGING] Ignored during active race:",
+                role
             );
+
             return;
         }
 
-        if (typeof payload.staged !== "boolean") {
+        let staged = payload.staged;
 
+        if (typeof staged !== "boolean") {
+            staged = payload.is_staged;
+        }
+
+        if (typeof staged !== "boolean") {
             console.log(
-                "[RACE] Invalid staging payload from:",
-                player.username
+                "[STAGING] INVALID PAYLOAD:",
+                role,
+                player.id,
+                JSON.stringify(payload)
             );
 
             return;
         }
 
-        // Accept staging status and store it on the server.
+        // Store staging on the actual sender's player object.
 
-        player.staged = payload.staged;
+        player.staged = staged;
 
-        cleanPayload.staged = player.staged;
+        cleanPayload.staged = staged;
 
         console.log(
-            "[RACE] STAGING UPDATE:",
-            player.username,
-            "| Staged:",
-            player.staged,
-            "| Room:",
-            room.code
+            `[STAGING UPDATE] ${role} | ` +
+            `Username: ${player.username} | ` +
+            `ID: ${player.id} | ` +
+            `Staged: ${staged} | ` +
+            `Room: ${room.code}`
         );
 
-        // Send the staging event to BOTH clients,
-        // including the player who sent it.
+        // Send the update to both clients.
 
         broadcast(room, {
             type: "race_event",
-            player_id: client.id,
+            player_id: player.id,
             data: {
                 event: "staging",
                 payload: cleanPayload
@@ -1094,34 +1093,33 @@ function relayRaceEvent(ws, data) {
             timestamp: Date.now()
         });
 
-        // Send the updated player staged values.
-
         sendRoomState(room);
 
-        // THIS IS THE IMPORTANT FIX:
-        // The server automatically starts when both are staged.
+        logStagingState(room, "Staging event received");
 
         tryStartRace(room, "both players staged");
 
         return;
     }
 
-    // Other events require an active race.
+    // ==========================================
+    // OTHER EVENTS REQUIRE ACTIVE RACE
+    // ==========================================
 
     if (!room.race_started) {
         console.log(
-            "[RACE EVENT] Ignored event before race start:",
+            "[RACE EVENT] Ignored before race start:",
             eventName
         );
+
         return;
     }
 
-    // --------------------------------------------------
+    // ==========================================
     // REACTION TIME
-    // --------------------------------------------------
+    // ==========================================
 
     if (eventName === "reaction_time") {
-
         if (!validNumber(payload.seconds, 0, 30)) {
             return;
         }
@@ -1131,52 +1129,47 @@ function relayRaceEvent(ws, data) {
         cleanPayload.seconds = payload.seconds;
 
         console.log(
-            "[RACE] Reaction time:",
-            player.username,
-            payload.seconds
+            `[REACTION] ${role}: ${payload.seconds}`
         );
     }
 
-    // --------------------------------------------------
+    // ==========================================
     // FALSE START
-    // --------------------------------------------------
+    // ==========================================
 
     else if (eventName === "false_start") {
-
         player.disqualified = true;
 
         cleanPayload.disqualified = true;
 
-        console.log(
-            "[RACE] FALSE START:",
-            player.username
-        );
+        console.log(`[FALSE START] ${role}`);
     }
 
-    // --------------------------------------------------
+    // ==========================================
     // LAUNCH
-    // --------------------------------------------------
+    // ==========================================
 
     else if (eventName === "launch") {
+        // Support clients that send an empty launch payload.
+        // Receiving the launch event itself means the player launched.
 
-        if (typeof payload.launched !== "boolean") {
-            return;
-        }
+        const launched =
+            typeof payload.launched === "boolean"
+                ? payload.launched
+                : true;
 
-        player.launched = payload.launched;
+        player.launched = launched;
 
-        cleanPayload.launched = player.launched;
+        cleanPayload.launched = launched;
 
         console.log(
-            "[RACE] Launch:",
-            player.username,
-            player.launched
+            `[LAUNCH] ${role} | Launched: ${launched}`
         );
     }
 
     broadcast(room, {
         type: "race_event",
-        player_id: client.id,
+        player_id: player.id,
         data: {
             event: eventName,
             payload: cleanPayload
@@ -1191,11 +1184,9 @@ function relayRaceEvent(ws, data) {
 // ==================================================
 
 function startRace(ws) {
-
     const client = clients.get(ws);
 
     if (!client || !client.room_code) {
-
         console.log(
             "[RACE] Start rejected: player is not in a room."
         );
@@ -1208,7 +1199,6 @@ function startRace(ws) {
     if (!room) return;
 
     if (room.host_id !== client.id) {
-
         return send(ws, {
             type: "error",
             message: "Only the host can start the race."
@@ -1216,7 +1206,6 @@ function startRace(ws) {
     }
 
     if (room.race_started) {
-
         console.log(
             "[RACE] Start request ignored. Race already started:",
             room.code
@@ -1225,34 +1214,27 @@ function startRace(ws) {
         return;
     }
 
-    console.log(
-        "[RACE] Host requested start:",
-        room.code
-    );
-
-    // Same validation and start logic as automatic staging.
+    console.log("[RACE] Host requested start:", room.code);
 
     const started = tryStartRace(room, "host request");
 
     if (!started && !room.race_started) {
-
         const players = Array.from(room.players.values());
 
         for (const player of players) {
-
             if (!player.car_scene) {
-
                 return send(ws, {
                     type: "error",
-                    message: player.username + " has not selected a car."
+                    message: player.username +
+                        " has not selected a car."
                 });
             }
 
             if (!player.staged) {
-
                 return send(ws, {
                     type: "error",
-                    message: player.username + " has not staged their car."
+                    message: player.username +
+                        " has not staged their car."
                 });
             }
         }
@@ -1270,7 +1252,6 @@ function startRace(ws) {
 // ==================================================
 
 function finishRace(ws, data) {
-
     const client = clients.get(ws);
 
     if (!client || !client.room_code) return;
@@ -1294,11 +1275,11 @@ function finishRace(ws, data) {
     };
 
     console.log(
-        "[RACE] Player finished:",
-        player.username,
+        `[RACE FINISH] ${getPlayerRole(room, player)} | ` +
+        `${player.username} | ` +
         "Disqualified:",
         player.disqualified,
-        "Reaction:",
+        "| Reaction:",
         player.reaction_time
     );
 
@@ -1315,7 +1296,6 @@ function finishRace(ws, data) {
         .every(player => player.finished);
 
     if (allFinished) {
-
         const results = {
             room_code: room.code,
             race_index: room.race_index,
@@ -1338,7 +1318,6 @@ function finishRace(ws, data) {
 // ==================================================
 
 function relayChatMessage(ws, data) {
-
     const client = clients.get(ws);
 
     if (!client || !client.room_code) return;
@@ -1377,7 +1356,6 @@ function relayChatMessage(ws, data) {
 // ==================================================
 
 function resetRace(ws) {
-
     const client = clients.get(ws);
 
     if (!client || !client.room_code) return;
@@ -1387,7 +1365,6 @@ function resetRace(ws) {
     if (!room) return;
 
     if (room.host_id !== client.id) {
-
         return send(ws, {
             type: "error",
             message: "Only the host can reset the race."
@@ -1400,7 +1377,6 @@ function resetRace(ws) {
         .every(player => player.finished);
 
     if (!allFinished) {
-
         return send(ws, {
             type: "error",
             message: "Both players must finish before resetting."
@@ -1420,6 +1396,8 @@ function resetRace(ws) {
 
     sendRoomState(room);
 
+    logStagingState(room, "Race reset");
+
     console.log("[RACE] Reset complete:", room.code);
 }
 
@@ -1429,13 +1407,11 @@ function resetRace(ws) {
 // ==================================================
 
 function handleMessage(ws, rawMessage) {
-
     let data;
 
     try {
         data = JSON.parse(rawMessage);
     } catch {
-
         return send(ws, {
             type: "error",
             message: "Invalid JSON."
@@ -1452,7 +1428,6 @@ function handleMessage(ws, rawMessage) {
     if (!client) return;
 
     switch (data.type) {
-
         case "set_username":
             setUsername(ws, data);
             break;
@@ -1506,18 +1481,15 @@ function handleMessage(ws, rawMessage) {
             break;
 
         case "ping":
-
             send(ws, {
                 type: "pong",
                 timestamp: Date.now(),
                 server_timestamp: Date.now(),
                 client_timestamp: data.client_timestamp || 0
             });
-
             break;
 
         default:
-
             send(ws, {
                 type: "error",
                 message: "Unknown message type."
@@ -1531,16 +1503,19 @@ function handleMessage(ws, rawMessage) {
 // ==================================================
 
 wss.on("connection", ws => {
-
     const id = generatePlayerId();
 
-    clients.set(ws, {
-
+    const client = {
         id,
         username: "Player",
         room_code: null,
         last_seen: Date.now()
-    });
+    };
+
+    clients.set(ws, client);
+
+    // WebSocket heartbeat state.
+    ws.isAlive = true;
 
     send(ws, {
         type: "connected",
@@ -1550,13 +1525,14 @@ wss.on("connection", ws => {
 
     console.log("[SERVER] New connection:", id);
 
+    ws.on("pong", () => {
+        ws.isAlive = true;
+        client.last_seen = Date.now();
+    });
+
     ws.on("message", message => {
-
-        const client = clients.get(ws);
-
-        if (client) {
-            client.last_seen = Date.now();
-        }
+        client.last_seen = Date.now();
+        ws.isAlive = true;
 
         handleMessage(ws, message.toString());
     });
@@ -1566,7 +1542,6 @@ wss.on("connection", ws => {
     });
 
     ws.on("error", error => {
-
         console.log("[SERVER] WebSocket error:", error.message);
 
         disconnectPlayer(ws);
@@ -1575,30 +1550,62 @@ wss.on("connection", ws => {
 
 
 // ==================================================
+// WEBSOCKET HEARTBEAT
+// ==================================================
+
+const heartbeat = setInterval(() => {
+    for (const ws of wss.clients) {
+        if (ws.readyState !== WebSocket.OPEN) {
+            continue;
+        }
+
+        if (ws.isAlive === false) {
+            const client = clients.get(ws);
+
+            console.log(
+                "[SERVER] WebSocket heartbeat timeout:",
+                client ? client.id : "Unknown"
+            );
+
+            ws.terminate();
+            continue;
+        }
+
+        ws.isAlive = false;
+
+        ws.ping();
+    }
+}, HEARTBEAT_INTERVAL);
+
+
+// ==================================================
 // STALE CONNECTION CLEANUP
 // ==================================================
 
 setInterval(() => {
-
     const now = Date.now();
 
     for (const [ws, client] of clients) {
-
         if (now - client.last_seen > PLAYER_TIMEOUT) {
-
             console.log(
-                "[SERVER] Connection timed out:",
+                "[SERVER] Application timeout:",
                 client.id
             );
 
             ws.terminate();
-
             disconnectPlayer(ws);
         }
-
     }
-
 }, 10000);
+
+
+// ==================================================
+// SERVER SHUTDOWN
+// ==================================================
+
+server.on("close", () => {
+    clearInterval(heartbeat);
+});
 
 
 // ==================================================
@@ -1606,9 +1613,12 @@ setInterval(() => {
 // ==================================================
 
 server.listen(PORT, "0.0.0.0", () => {
-
     console.log(
-        "Vortex Drag Racing Multiplayer server running on port " + PORT
+        "Vortex Drag Racing Multiplayer server running on port " +
+        PORT
     );
 
+    console.log("[SERVER] Maximum players per room:", MAX_PLAYERS_PER_ROOM);
+    console.log("[SERVER] Race start delay:", RACE_START_DELAY);
+    console.log("[SERVER] WebSocket heartbeat:", HEARTBEAT_INTERVAL);
 });
