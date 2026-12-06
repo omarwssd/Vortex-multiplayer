@@ -12,7 +12,6 @@ const MAX_STATE_RATE = 30;
 const RACE_START_DELAY = 4000;
 const MAX_USERNAME_LENGTH = 20;
 const MAX_CAR_PATH_LENGTH = 200;
-
 const HEARTBEAT_INTERVAL = 15000;
 
 const rooms = new Map();
@@ -22,7 +21,18 @@ const ALLOWED_RACE_EVENTS = [
     "staging",
     "reaction_time",
     "false_start",
-    "launch"
+    "launch",
+    "race_points_checkpoint",
+    "race_points_reaction",
+    "race_points_finish"
+];
+
+const ALLOWED_CHECKPOINTS = [
+    "60ft",
+    "330ft",
+    "1/8 Mile",
+    "1/4 Mile",
+    "1/2 Mile"
 ];
 
 
@@ -397,6 +407,130 @@ function cleanCarTuning(value) {
 
 
 // ==================================================
+// CLEAN RACE RESULTS
+// ==================================================
+
+function cleanRaceResult(value) {
+    if (!value || typeof value !== "object" ||
+        Array.isArray(value)) {
+        return {};
+    }
+
+    const result = {};
+
+    const finishDistance = cleanString(
+        value.finish_distance,
+        30
+    );
+
+    if (finishDistance) {
+        result.finish_distance = finishDistance;
+    }
+
+    if (validNumber(value.total_time, 0, 3600)) {
+        result.total_time = value.total_time;
+    }
+
+    if (validNumber(value.reaction_time, -1, 30)) {
+        result.reaction_time = value.reaction_time;
+    }
+
+    // Preserve checkpoint times.
+
+    if (value.distances &&
+        typeof value.distances === "object" &&
+        !Array.isArray(value.distances)) {
+
+        result.distances = {};
+
+        for (const distance of ALLOWED_CHECKPOINTS) {
+            const seconds = value.distances[distance];
+
+            if (validNumber(seconds, 0, 3600)) {
+                result.distances[distance] = seconds;
+            }
+        }
+    }
+
+    return result;
+}
+
+
+// ==================================================
+// DETERMINE RACE WINNER
+// ==================================================
+
+function determineRaceWinner(room) {
+    const players = Array.from(room.players.values());
+
+    // A valid winner must have finished,
+    // must not be disqualified,
+    // and must have a valid race time.
+
+    const validPlayers = players.filter(player =>
+        player.finished &&
+        !player.disqualified &&
+        player.race_result &&
+        validNumber(player.race_result.total_time, 0, 3600)
+    );
+
+    // Nobody completed a valid race.
+
+    if (validPlayers.length === 0) {
+        return {
+            winner: null,
+            is_tie: false,
+            reason: "no_valid_finish"
+        };
+    }
+
+    // Only one player has a valid result.
+
+    if (validPlayers.length === 1) {
+        const player = validPlayers[0];
+
+        return {
+            winner: {
+                player_id: player.id,
+                username: player.username,
+                total_time: player.race_result.total_time
+            },
+            is_tie: false,
+            reason: "opponent_disqualified"
+        };
+    }
+
+    const first = validPlayers[0];
+    const second = validPlayers[1];
+
+    const firstTime = first.race_result.total_time;
+    const secondTime = second.race_result.total_time;
+
+    // Equal times are a tie.
+
+    if (Math.abs(firstTime - secondTime) < 0.0005) {
+        return {
+            winner: null,
+            is_tie: true,
+            reason: "equal_times"
+        };
+    }
+
+    const winner = firstTime < secondTime ? first : second;
+
+    return {
+        winner: {
+            player_id: winner.id,
+            username: winner.username,
+            total_time: winner.race_result.total_time
+        },
+        is_tie: false,
+        reason: "fastest_time"
+    };
+}
+
+
+// ==================================================
 // AUTOMATIC RACE START
 // ==================================================
 
@@ -415,8 +549,6 @@ function tryStartRace(room, reason = "unknown") {
 
     const playerList = Array.from(room.players.values());
 
-    // Both players must have registered cars.
-
     for (const player of playerList) {
         if (!player.car_scene) {
             console.log(
@@ -427,8 +559,6 @@ function tryStartRace(room, reason = "unknown") {
             return false;
         }
     }
-
-    // Both players must be staged.
 
     const notStaged = playerList.filter(player => !player.staged);
 
@@ -445,9 +575,7 @@ function tryStartRace(room, reason = "unknown") {
         return false;
     }
 
-    // ==========================================
     // BOTH PLAYERS READY
-    // ==========================================
 
     room.race_started = true;
 
@@ -484,8 +612,6 @@ function tryStartRace(room, reason = "unknown") {
     console.log("[RACE] Countdown delay:", RACE_START_DELAY, "ms");
     console.log("========================================");
     console.log("");
-
-    // Send identical timestamp to both clients.
 
     broadcast(room, {
         type: "race_started",
@@ -1036,9 +1162,7 @@ function relayRaceEvent(ws, data) {
     const role = getPlayerRole(room, player);
     const cleanPayload = {};
 
-    // ==========================================
     // STAGING
-    // ==========================================
 
     if (eventName === "staging") {
         if (room.race_started) {
@@ -1067,8 +1191,6 @@ function relayRaceEvent(ws, data) {
             return;
         }
 
-        // Store staging on the actual sender's player object.
-
         player.staged = staged;
 
         cleanPayload.staged = staged;
@@ -1080,8 +1202,6 @@ function relayRaceEvent(ws, data) {
             `Staged: ${staged} | ` +
             `Room: ${room.code}`
         );
-
-        // Send the update to both clients.
 
         broadcast(room, {
             type: "race_event",
@@ -1102,9 +1222,7 @@ function relayRaceEvent(ws, data) {
         return;
     }
 
-    // ==========================================
     // OTHER EVENTS REQUIRE ACTIVE RACE
-    // ==========================================
 
     if (!room.race_started) {
         console.log(
@@ -1115,11 +1233,11 @@ function relayRaceEvent(ws, data) {
         return;
     }
 
-    // ==========================================
     // REACTION TIME
-    // ==========================================
 
-    if (eventName === "reaction_time") {
+    if (eventName === "reaction_time" ||
+        eventName === "race_points_reaction") {
+
         if (!validNumber(payload.seconds, 0, 30)) {
             return;
         }
@@ -1133,9 +1251,7 @@ function relayRaceEvent(ws, data) {
         );
     }
 
-    // ==========================================
     // FALSE START
-    // ==========================================
 
     else if (eventName === "false_start") {
         player.disqualified = true;
@@ -1145,14 +1261,9 @@ function relayRaceEvent(ws, data) {
         console.log(`[FALSE START] ${role}`);
     }
 
-    // ==========================================
     // LAUNCH
-    // ==========================================
 
     else if (eventName === "launch") {
-        // Support clients that send an empty launch payload.
-        // Receiving the launch event itself means the player launched.
-
         const launched =
             typeof payload.launched === "boolean"
                 ? payload.launched
@@ -1166,6 +1277,52 @@ function relayRaceEvent(ws, data) {
             `[LAUNCH] ${role} | Launched: ${launched}`
         );
     }
+
+    // CHECKPOINT TIMES
+
+    else if (eventName === "race_points_checkpoint") {
+        const distance = cleanString(payload.distance, 30);
+
+        if (!ALLOWED_CHECKPOINTS.includes(distance)) {
+            return;
+        }
+
+        if (!validNumber(payload.seconds, 0, 3600)) {
+            return;
+        }
+
+        cleanPayload.distance = distance;
+        cleanPayload.seconds = payload.seconds;
+
+        console.log(
+            `[CHECKPOINT] ${role} | ` +
+            `${distance}: ${payload.seconds}`
+        );
+    }
+
+    // FINISH INFORMATION
+
+    else if (eventName === "race_points_finish") {
+        const finishDistance = cleanString(
+            payload.finish_distance,
+            30
+        );
+
+        if (!finishDistance ||
+            !validNumber(payload.total_time, 0, 3600)) {
+            return;
+        }
+
+        cleanPayload.finish_distance = finishDistance;
+        cleanPayload.total_time = payload.total_time;
+
+        console.log(
+            `[RACE POINTS FINISH] ${role} | ` +
+            `${finishDistance} | ${payload.total_time}`
+        );
+    }
+
+    // RELAY EVENT TO BOTH PLAYERS
 
     broadcast(room, {
         type: "race_event",
@@ -1264,7 +1421,9 @@ function finishRace(ws, data) {
 
     if (!player || player.finished) return;
 
-    const result = cleanCarTuning(data.data);
+    // Sanitize race results without removing nested checkpoint data.
+
+    const result = cleanRaceResult(data.data);
 
     player.finished = true;
 
@@ -1277,11 +1436,15 @@ function finishRace(ws, data) {
     console.log(
         `[RACE FINISH] ${getPlayerRole(room, player)} | ` +
         `${player.username} | ` +
-        "Disqualified:",
+        "Time:",
+        player.race_result.total_time ?? "INVALID",
+        "| Disqualified:",
         player.disqualified,
         "| Reaction:",
         player.reaction_time
     );
+
+    // Tell the opponent this player has finished.
 
     broadcast(room, {
         type: "race_finished",
@@ -1292,24 +1455,62 @@ function finishRace(ws, data) {
 
     sendRoomState(room);
 
+    // Check whether both players have submitted their results.
+
     const allFinished = Array.from(room.players.values())
         .every(player => player.finished);
 
-    if (allFinished) {
-        const results = {
-            room_code: room.code,
-            race_index: room.race_index,
-            players: getPlayerList(room),
-            completed_at: Date.now()
-        };
+    if (!allFinished) {
+        console.log(
+            "[RACE] Waiting for remaining player:",
+            room.code
+        );
 
-        broadcast(room, {
-            type: "race_complete",
-            results
-        });
-
-        console.log("[RACE] Both players finished:", room.code);
+        return;
     }
+
+    // BOTH PLAYERS HAVE FINISHED.
+    // THE SERVER NOW DETERMINES THE WINNER.
+
+    const winnerData = determineRaceWinner(room);
+
+    const results = {
+        room_code: room.code,
+        race_index: room.race_index,
+
+        players: getPlayerList(room),
+
+        winner: winnerData.winner,
+        is_tie: winnerData.is_tie,
+        result_reason: winnerData.reason,
+
+        completed_at: Date.now()
+    };
+
+    // Send identical results to both clients.
+
+    broadcast(room, {
+        type: "race_complete",
+        results: results
+    });
+
+    if (winnerData.winner) {
+        console.log("");
+        console.log("========================================");
+        console.log("[RACE] RACE COMPLETED!");
+        console.log("[RACE] WINNER:", winnerData.winner.username);
+        console.log("[RACE] WINNER ID:", winnerData.winner.player_id);
+        console.log("[RACE] WINNING TIME:", winnerData.winner.total_time);
+        console.log("[RACE] ROOM:", room.code);
+        console.log("========================================");
+        console.log("");
+    } else if (winnerData.is_tie) {
+        console.log("[RACE] RESULT: TIE");
+    } else {
+        console.log("[RACE] RESULT: NO VALID WINNER");
+    }
+
+    console.log("[RACE] Both players finished:", room.code);
 }
 
 
@@ -1514,7 +1715,6 @@ wss.on("connection", ws => {
 
     clients.set(ws, client);
 
-    // WebSocket heartbeat state.
     ws.isAlive = true;
 
     send(ws, {
@@ -1621,4 +1821,6 @@ server.listen(PORT, "0.0.0.0", () => {
     console.log("[SERVER] Maximum players per room:", MAX_PLAYERS_PER_ROOM);
     console.log("[SERVER] Race start delay:", RACE_START_DELAY);
     console.log("[SERVER] WebSocket heartbeat:", HEARTBEAT_INTERVAL);
+    console.log("[SERVER] Race points synchronization: ENABLED");
+    console.log("[SERVER] Server-side winner detection: ENABLED");
 });
